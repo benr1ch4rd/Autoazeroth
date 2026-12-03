@@ -1,0 +1,745 @@
+-- Elemental Shaman (Forever) -- actor.lua
+--
+-- Built from the Method WoW Forever Elemental guide (rotation-and-playstyle,
+-- talents and bis-gear-and-stats pages, patch 1.60.1, 12 Nov 2026). The guide's own
+-- words are quoted where they decide a rung.
+--
+-- === THE ORDER ===========================================================
+--
+--   always        engage whatever is attacking me or my party
+--                 heal myself (above the target guard)
+--   out of combat shield -> totems in advance -> pull
+--   in combat     shield -> interrupt -> Grounding -> Purge -> totems
+--                 -> Lightning Mastery + racial -> damage
+--   damage, one target: Flame Shock (refresh) -> [Fire Nova if asked] ->
+--                 [Lava Burst if asked, with Flame Shock up] -> Lightning Bolt
+--   damage, a pack: Fire Nova (on cooldown) -> Chain Lightning -> Lightning Bolt
+--                 while Chain Lightning cools down
+--
+-- WHAT THE GUIDE SAYS AND WHAT THIS DOES WITH IT. "Place totems in advance,
+-- Searing Totem + utility totems" -> runTotems, automatic fire slot. "Cast Flame
+-- Shock and refresh it when it is about to fall off" -> runFlameShock reads the
+-- recorded dot clock. "Cast Lightning Mastery and your racial ability" -> runBurst.
+-- "Place Magma Totem / Cast Fire Nova on cooldown / Spam Chain Lightning until
+-- Lightning Mastery runs out / Cast Chain Lightning on cooldown" -> the AoE branch.
+--
+-- MANA is the spec's stated weakness. The mana floor ships at 0 (cast until empty);
+-- the guide's mana answers are talents (Water Shield, Mindfulness, Elemental Focus),
+-- which are in the recommended build, and Mana Spring Totem, which is the default
+-- water totem. No mana potion is driven: no potion id is verified in this repo for
+-- this client, and an invented id would be a dead branch.
+--
+-- WHAT IS NOT HERE, AND WHY. Tremor Totem and the resistance totems answer a
+-- debuff type or school this rotation does not model. Hex, Frost Shock and the
+-- other crowd tools are not part of the guide's rotation. Lava Burst is a rune
+-- ability the guide does not list: bound, gated, OFF.
+
+local unlocker, AA, ns = ...
+
+local C = AA.Classic or (AA.Engine and AA.Engine.Classic)
+if not C then
+    if AA.Log then
+        AA.Log:Error("Rotation", "Elemental Shaman (Forever) cannot load: AA.Classic is unavailable.")
+    end
+    return
+end
+
+-- The framework functions this bundle reads were added with classic_beta 1.14.
+-- A bundle can be published separately from the engine, so refuse once, loudly,
+-- rather than throw inside the tick on every pass.
+if type(C.ShouldInterrupt) ~= "function" or type(C.GroupSize) ~= "function"
+    or type(C.StartAttack) ~= "function" or type(C.MayTarget) ~= "function" then
+    if AA.Log and AA.Log.Error then
+        AA.Log:Error("Rotation", "Elemental Shaman (Forever) needs engine 1.14 or newer, so it was not loaded.")
+    end
+    return
+end
+
+local S = ns.spells
+if not S then return end
+
+local player, target = C.player, C.target
+
+-- SPEC INDEX IS A STUB. Classic has no specialisations and Actor:Enabled() tests
+-- the class only, so this number is never compared with anything. 262 is the
+-- retail Blizzard id for this spec (262 Elemental, 263 Enhancement, 264
+-- Restoration): INFERRED from Blizzard's order, not attested by any classic
+-- Enhancement or Restoration actor in the tree.
+local actor = C.Actor:New({ spec = 262, class = "shaman" })
+
+-- === SETTINGS ==========================================================
+-- READ AT CALL TIME, never at file scope: a file-scope read freezes the default
+-- for the session and the user's control then does nothing. The default written
+-- at each call site MUST equal the one declared in gui.lua (the offline test
+-- compares the two).
+local function setting(key, fallback)
+    local value = ns.settings and ns.settings[key]
+    if value == nil then return fallback end
+    return value
+end
+local function number(key, fallback)
+    return tonumber(setting(key, fallback)) or fallback
+end
+local function enabled(key)
+    return setting(key, true) and true or false
+end
+local function enabledOff(key)
+    return setting(key, false) and true or false
+end
+local function choice(key, fallback)
+    local v = setting(key, fallback)
+    if type(v) ~= "string" then return fallback end
+    return v
+end
+
+local function now()
+    return (GetTime and GetTime()) or 0
+end
+
+-- All the bundle's mutable state lives in one table so the chunk stays far under
+-- the 200-locals and 60-upvalues limits of PUC-Lua 5.1.
+local V = {
+    dropAt = {},         -- totem name -> GetTime of our last drop
+    dropPos = {},        -- totem name -> { x, y } where we dropped it
+    fireWas = "searing", -- last auto fire-totem choice (deadband memory)
+    waterHold = 0,       -- no water totem before this time (Mana Tide owns the slot)
+    manualClearAt = -1, prevGuid = nil, prevDead = false,
+    lastSelfHealAt = 0, lastCdAt = 0, lastPullAt = 0, lastImbueAt = 0,
+    lastCureAt = 0, nsAt = nil, primeAt = 0, primeTries = 0,
+    members = nil, membersAt = 0, lastMaelAt = 0,
+    totemAt = 0,
+}
+
+-- Mana floors FAIL OPEN. Unit.power launders a refused read to 0, exactly the
+-- number an empty bar gives, so powerMax > 0 is the only thing that tells "empty"
+-- from "cannot read". Every caller is a SPEND floor, so unreadable counts as
+-- above it: at worst one cast at a low bar, never a rotation that switches off.
+local function manaAbove(floor)
+    local m, max = player.mana, player.powerMax
+    if type(m) ~= "number" or type(max) ~= "number" or max <= 0 then
+        return true
+    end
+    return m >= floor
+end
+
+-- Health percent of any unit, or nil for "cannot tell". Unit.hp answers 0 when the
+-- max is unreadable, so the max is checked first.
+local function hpOf(unit)
+    local out
+    pcall(function()
+        local max = unit.hpMax
+        if type(max) == "number" and max > 0 then out = unit.hp end
+    end)
+    if type(out) ~= "number" then return nil end
+    return out
+end
+
+local function haveFoe()
+    local ok, v = pcall(function()
+        return target.exists == true and target.enemy == true and target.dead == false
+    end)
+    return ok and v == true
+end
+
+local function grouped()
+    local n = C.GroupSize()
+    return type(n) == "number" and n > 1
+end
+
+-- Buff of ours missing, counting every rank and the other spells in the same slot.
+-- Unknown counts as present (Spell:BuffMissing), so a refused read never re-casts.
+local function buffMissing(spell, extra, unit)
+    if not spell or not spell.BuffMissing then return false end
+    return spell:BuffMissing(unit or player, extra)
+end
+
+
+-- A dot's seconds left on `unit`: nil = definitely absent, a number = present.
+-- PRESENT WITH NO READABLE CLOCK answers 99, never 0: 0 would re-apply the dot on
+-- every tick (the refusal-reads-as-absent trap this framework warns about).
+local function dotLeft(spell, unit)
+    if not spell or not spell:Known() then return nil end
+    local ids = spell:RankIds()
+    if not ids then return nil end
+    local present
+    pcall(function() present = unit.debuffFrom(ids) end)
+    if not present then return nil end
+    local best = 0
+    for i = 1, #present do
+        pcall(function()
+            local r = unit.debuffRemains(present[i])
+            if type(r) == "number" and r > best then best = r end
+        end)
+    end
+    if best <= 0 then return 99 end
+    return best
+end
+
+-- Enemies within `range` of `unit`. Falls back to the player-centred count when a
+-- position cannot be read; an unreadable list gives 1 (the target itself), never an
+-- invented crowd.
+local function enemiesAround(unit, range)
+    local n
+    pcall(function()
+        local list = C.enemies:Around(unit, range)
+        if type(list) == "table" then n = #list end
+    end)
+    if type(n) ~= "number" or n < 1 then
+        pcall(function() n = C.enemies:Count(range) end)
+    end
+    if type(n) ~= "number" or n < 1 then return 1 end
+    return n
+end
+
+-- Seconds of ttd on the target, or nil when the engine has no estimate.
+local function targetTtd()
+    local v
+    pcall(function() v = target.ttd end)
+    if type(v) ~= "number" then return nil end
+    return v
+end
+
+-- Is the target an elite or boss? true / false / nil (cannot tell). UnitClassification
+-- is resolved through the bundle environment, which is where the engine installs its
+-- secret-laundered wrappers, and the compare sits INSIDE the pcall because the
+-- classification string can be secret.
+local function targetIsBig()
+    local big
+    pcall(function()
+        local env = getfenv(1)
+        local fn = env and env.UnitClassification
+        if type(fn) ~= "function" then return end
+        local c = fn("target")
+        if c == nil then return end
+        big = (c == "elite" or c == "worldboss" or c == "rareelite" or c == "rare") and true or false
+    end)
+    return big
+end
+
+-- Burst gate shared by the cooldown rungs: enough fight left, elite only if asked.
+-- Anything we cannot read lets the cooldown go: a nil is a question, not a "no".
+local function cdWorth(minTtd, eliteOnly)
+    local ttd = targetTtd()
+    if ttd ~= nil and ttd < minTtd then return false end
+    if eliteOnly then
+        local big = targetIsBig()
+        if big == false then return false end
+    end
+    return true
+end
+
+-- Racials by id. Blood Fury 20572 and Berserking 20554: aa/core/data/classic_beta/
+-- id_spell.lua (BLOODFURY / BERSERKING) and aa/data/classic_beta/spell_data.lua.
+-- Known() is false for a race that does not have them, so the rung is inert.
+local function castRacial()
+    if S.bloodFury:Known() and S.bloodFury:Cast(player, "racial") then return true end
+    if S.berserking:Known() and S.berserking:Cast(player, "racial") then return true end
+    return false
+end
+
+
+-- === ENGAGE: WHO IS ATTACKING US =======================================
+--
+-- Nameplates are the only source of a unit TOKEN for an arbitrary nearby mob on
+-- this client (object-manager entries carry a guid and a pointer but no token,
+-- and ObjectTarget does not exist here). The plate field is `unitToken` on 1.60;
+-- both spellings are read. Same shape as the other classic bundles: this is
+-- bot-wide behaviour, not a class opinion.
+local function plateTokens()
+    local out = {}
+    local NP = C_NamePlate
+    if not (NP and NP.GetNamePlates) then return out end
+    local ok, plates = pcall(NP.GetNamePlates)
+    if not ok or type(plates) ~= "table" then return out end
+    for i = 1, #plates do
+        local plate = plates[i]
+        if type(plate) == "table" then
+            local t = rawget(plate, "unitToken") or rawget(plate, "namePlateUnitToken")
+            if type(t) == "string" then out[#out + 1] = t end
+        end
+    end
+    return out
+end
+
+local function platesReadable()
+    local v
+    pcall(function() v = GetCVar and GetCVar("nameplateShowEnemies") end)
+    return v == "1" or v == 1
+end
+
+local function defendTokens()
+    local out = { "player" }
+    if not enabled("ele_engage_party") then return out end
+    local n = C.GroupSize() or 0
+    if n > 1 then
+        local members = n - 1
+        if members > 4 then members = 4 end
+        for i = 1, members do out[#out + 1] = "party" .. i end
+    end
+    return out
+end
+
+-- Returns token. nil means NOBODY KNOWN to be attacking, or the plates cannot be
+-- read; callers do nothing on nil, which is the safe direction for an engage.
+local function findAttacker(tokens)
+    if not platesReadable() then return nil end
+    local plates = plateTokens()
+    local fallback
+    for i = 1, #plates do
+        local t = plates[i]
+        local hostile, dead = false, true
+        pcall(function()
+            hostile = UnitCanAttack("player", t) and true or false
+            dead = UnitIsDead(t) and true or false
+        end)
+        -- Grey mobs are refused by the FRAMEWORK (Settings > Combat), via MayTarget.
+        if hostile and not dead and C.MayTarget(t) then
+            for j = 1, #tokens do
+                local onUs = false
+                pcall(function()
+                    onUs = UnitIsUnit(t .. "target", tokens[j]) and true or false
+                end)
+                if onUs then
+                    if tokens[j] == "player" then return t end
+                    fallback = fallback or t
+                end
+            end
+        end
+    end
+    return fallback
+end
+
+local function targetUnit(token)
+    local P = AA.protected or (AA.Engine and AA.Engine.protected)
+    if not (P and P.TargetUnit and token) then return false end
+    if not C.MayTarget(token) then return false end
+    local already = false
+    pcall(function() already = UnitIsUnit("target", token) and true or false end)
+    if already then return false end
+    local ok = false
+    pcall(function()
+        P.TargetUnit(token)
+        ok = true
+    end)
+    return ok
+end
+
+-- Respect a manual target clear so the player can run away. A mob that DIES leaves
+-- a selected corpse, so target.dead goes true before the unit vanishes:
+-- vanished-while-alive is the player, vanished-while-dead is natural.
+local function noteTargetChange()
+    local cur = (target.exists and target.guid) or nil
+    if V.prevGuid and not cur and not V.prevDead then
+        V.manualClearAt = now()
+    end
+    V.prevGuid = cur
+    V.prevDead = (target.exists and target.dead) or false
+end
+
+local function engageSuppressed()
+    local secs = number("ele_engage_respect_clear", 5)
+    if secs <= 0 then return false end
+    return (now() - V.manualClearAt) < secs
+end
+
+-- Only turn the character when something is actually on us. nil leaves the
+-- framework's default (always face) alone, so an unreadable answer never stalls.
+C.ShouldFace = function()
+    if not enabledOff("ele_face_when_attacked") then return nil end
+    if not platesReadable() then return nil end
+    return findAttacker({ "player" }) ~= nil
+end
+
+
+-- === THE TOTEM BAR =====================================================
+--
+-- One totem per element, and a second totem of the same element REPLACES the
+-- first: that is one totem and one wasted global, not two. So the rule is "one
+-- wanted totem per element", chosen by pickTotem (defined by the spec below),
+-- and a totem is dropped only when the bar says it is gone.
+--
+-- Spell:TotemActive() reads the bar through the framework and answers
+-- active, secondsLeft, READABLE. READABLE false means a slot could not be read, so
+-- "not active" is NOT proof the totem is down: GetTotemInfo is refused under combat
+-- taint, and treating that refusal as "no totem" re-drops every totem on every tick
+-- and starves everything below it in the list. An unreadable bar therefore drops
+-- at most once per TOTEM_BLIND seconds.
+local TOTEM_BLIND = 45
+local TOTEM_ORDER = { "fire", "earth", "air", "water" }
+
+local pickTotem   -- assigned by the spec part: pickTotem(element, adds) -> spell or nil
+
+local function playerXY()
+    local x, y
+    pcall(function() x, y = player.position() end)
+    if type(x) == "number" and type(y) == "number" then return x, y end
+    return nil
+end
+
+-- Group totems have a radius, so a totem we have walked away from is as good as
+-- gone. A position we cannot read says "not far".
+local function movedFar(spell)
+    local p = V.dropPos[spell.name]
+    if not p then return false end
+    local x, y = playerXY()
+    if not x then return false end
+    local leash = number("ele_totem_leash", 35)
+    local dx, dy = x - p[1], y - p[2]
+    return (dx * dx + dy * dy) > (leash * leash)
+end
+
+local function totemMana()
+    return number("ele_totem_mana", 20)
+end
+
+local function dropTotem(spell)
+    if not spell or not spell:Known() then return false end
+    local t = now()
+    local last = V.dropAt[spell.name]
+    if last and (t - last) < number("ele_totem_redrop", 12) then return false end
+    local active, left, readable = spell:TotemActive()
+    if readable then
+        if active and left > number("ele_totem_refresh", 4) and not movedFar(spell) then
+            return false
+        end
+    elseif last and (t - last) < TOTEM_BLIND and not movedFar(spell) then
+        return false
+    end
+    if not manaAbove(totemMana()) then return false end
+    if not spell:Cast(player, "totem") then return false end
+    V.dropAt[spell.name] = t
+    local x, y = playerXY()
+    V.dropPos[spell.name] = x and { x, y } or nil
+    return true
+end
+
+-- Totems in advance, but only when a fight is coming: a foe is selected, or we are
+-- in a group (a tank is about to pull). A solo character with nothing targeted
+-- does not burn mana on a totem it will walk away from.
+local function preCombatOk()
+    if not enabled("ele_totem_precombat") then return false end
+    return grouped() or haveFoe()
+end
+
+local function runTotems(adds)
+    if not enabled("ele_totems") then return false end
+    if player.mounted == true then return false end
+    -- BUG #93 (Forever): a cast out of combat while mounted dismounts; only a definite not-mounted lets upkeep through.
+    if not player.combat and player.mounted ~= false then return false end
+    if not player.combat and not preCombatOk() then return false end
+    -- Four totem slots are four bar reads each; ten checks a second is more than a
+    -- totem ever needs.
+    local t = now()
+    if t - V.totemAt < 0.4 then return false end
+    V.totemAt = t
+    for i = 1, #TOTEM_ORDER do
+        local spell = pickTotem(TOTEM_ORDER[i], adds)
+        if spell and dropTotem(spell) then return true end
+    end
+    return false
+end
+
+-- Is ANY fire totem on the bar? true / false / nil (cannot read the bar). Fire Nova
+-- detonates the active fire totem, so it needs one; nil lets the cast go (a failed
+-- cast costs nothing, a skipped Fire Nova costs damage).
+local function fireTotemUp()
+    local list = { S.searingTotem, S.magmaTotem, S.flametongueTotem }
+    local unreadable = false
+    for i = 1, #list do
+        local spell = list[i]
+        if spell and spell:Known() then
+            local active, _, readable = spell:TotemActive()
+            if active then return true end
+            if not readable then unreadable = true end
+        end
+    end
+    if unreadable then return nil end
+    return false
+end
+
+
+-- === SHIELD ============================================================
+--
+-- Lightning Shield and Water Shield are one slot: casting one replaces the other,
+-- so the missing-check counts BOTH as "a shield is up". If the chosen shield is not
+-- learned (Water Shield is a talent here) the other one stands in. An unreadable
+-- aura counts as present (Spell:BuffMissing), so a refused read never re-casts.
+local function runShield(inCombat)
+    local want = choice("ele_shield", "water")
+    if want == "none" then return false end
+    local spell = (want == "water") and S.waterShield or S.lightningShield
+    if not spell:Known() then
+        spell = (spell == S.waterShield) and S.lightningShield or S.waterShield
+    end
+    if not spell:Known() then return false end
+    if inCombat and not enabled("ele_shield_combat") then return false end
+    if not buffMissing(spell, { S.waterShield, S.lightningShield }) then return false end
+    return spell:Cast(player, "shield") and true or false
+end
+
+
+-- === INTERRUPT AND GROUNDING ===========================================
+--
+-- Earth Shock stops a cast outright and ignores the damage floors: an interrupt is
+-- worth mana the rotation was saving. It keeps its own hard floor.
+local function runInterrupt()
+    if not enabled("ele_interrupt") then return false end
+    if not S.earthShock:Known() then return false end
+    if not C.ShouldInterrupt(target) then return false end
+    if not manaAbove(number("ele_interrupt_mana", 10)) then return false end
+    return S.earthShock:Cast(target, "interrupt") and true or false
+end
+
+-- Grounding Totem eats one spell and takes the AIR slot while it stands, so the
+-- wanted air totem is held back for GROUND_HOLD seconds instead of being dropped
+-- straight over it on the next tick. It does not ask ShouldInterrupt: it absorbs a
+-- cast whether or not the cast could have been interrupted.
+local GROUND_HOLD = 10
+local function runGrounding()
+    if not enabledOff("ele_grounding") then return false end
+    if not S.groundingTotem:Known() then return false end
+    if not (target.casting or target.channeling) then return false end
+    local active, _, readable = S.groundingTotem:TotemActive()
+    if active or not readable then return false end
+    if not manaAbove(totemMana()) then return false end
+    if S.groundingTotem:Cast(player, "grounding") then
+        V.airHold = now() + GROUND_HOLD
+        return true
+    end
+    return false
+end
+
+-- === SELF HEAL =========================================================
+--
+-- Healing Wave on ourselves when low, ABOVE the target guard in the tick: being
+-- beaten on with nothing selected is exactly when it matters. Lesser Healing Wave
+-- (1.5 s cast) replaces it when we are in real trouble and have it.
+local function runSelfHeal()
+    if not enabled("ele_heal_self") then return false end
+    local hp = hpOf(player)
+    if hp == nil then return false end
+    local floor = number("ele_heal_self_hp", 35)
+    if hp > floor then return false end
+    if not manaAbove(number("ele_heal_self_mana", 15)) then return false end
+    if now() - V.lastSelfHealAt < 1.5 then return false end
+    local spell = S.healingWave
+    if hp <= floor * 0.5 and S.lesserHealingWave:Known() then spell = S.lesserHealingWave end
+    if spell:Cast(player, "self heal") then
+        V.lastSelfHealAt = now()
+        return true
+    end
+    return false
+end
+
+-- === PURGE =============================================================
+-- Unit.purgeable lists helpful MAGIC auras on the target from the recorded aura
+-- store; nil means none recorded or no evidence, which is "do nothing".
+local function runPurge()
+    if not enabledOff("ele_purge") then return false end
+    if not S.purge:Known() then return false end
+    if not manaAbove(number("ele_purge_mana", 30)) then return false end
+    local list
+    pcall(function() list = target.purgeable end)
+    if type(list) ~= "table" or #list == 0 then return false end
+    return S.purge:Cast(target, "purge") and true or false
+end
+
+
+-- === TOTEM CHOICES =====================================================
+--
+-- The guide: "Place totems in advance, Searing Totem + utility totems for the
+-- group" for single target, and "Place Magma Totem" for AoE. The fire slot is
+-- therefore AUTOMATIC by default: Searing, swapping to Magma when a pack is
+-- close, with a deadband of two so a mob wandering in and out of the radius does
+-- not make the two replace each other forever.
+pickTotem = function(element, adds)
+    if element == "fire" then
+        local want = choice("ele_totem_fire", "auto")
+        if want == "none" then return nil end
+        if want == "searing" then return S.searingTotem end
+        if want == "magma" then return S.magmaTotem end
+        if want == "flametongue" then return S.flametongueTotem end
+        local n = number("ele_totem_magma_adds", 3)
+        if adds >= n then V.fireWas = "magma"
+        elseif adds <= n - 2 then V.fireWas = "searing" end
+        if V.fireWas == "magma" and S.magmaTotem:Known() then return S.magmaTotem end
+        return S.searingTotem
+    elseif element == "earth" then
+        local want = choice("ele_totem_earth", "strength")
+        if want == "strength" then return S.strengthOfEarthTotem end
+        if want == "stoneskin" then return S.stoneskinTotem end
+        return nil
+    elseif element == "water" then
+        local want = choice("ele_totem_water", "mana_spring")
+        if want == "mana_spring" then return S.manaSpringTotem end
+        if want == "healing_stream" then return S.healingStreamTotem end
+        return nil
+    end
+    if V.airHold and now() < V.airHold then return nil end
+    local want = choice("ele_totem_air", "windfury")
+    if want == "windfury" then return S.windfuryTotem end
+    if want == "grace" then return S.graceOfAirTotem end
+    return nil
+end
+
+-- === BURST =============================================================
+--
+-- Lightning Mastery (talent spell 16166, named Elemental Mastery in the client's
+-- spell table) is "your big cooldown, pair this up with racials". It is used when
+-- the fight is long enough to be worth it, then the racial rides on top of it.
+local function chainMin()
+    return number("ele_chain_min_targets", 3)
+end
+
+local function runBurst(adds)
+    if not cdWorth(number("ele_cd_min_ttd", 12), enabledOff("ele_cd_elite_only")) then
+        return false
+    end
+    local t = now()
+    local aoeGate = chainMin()
+    if enabled("ele_mastery") and S.lightningMastery:Known()
+        and not (enabledOff("ele_mastery_aoe_only") and adds < aoeGate) then
+        if S.lightningMastery:Cast(player, "lightning mastery") then
+            V.lastCdAt = t
+            return true
+        end
+    end
+    if enabled("ele_racial") then
+        local pair = enabled("ele_racial_with_mastery")
+        if (not pair) or (t - V.lastCdAt) < 15 or not S.lightningMastery:Known() then
+            if castRacial() then return true end
+        end
+    end
+    return false
+end
+
+-- === THE DAMAGE RUNGS ==================================================
+
+local function aoeWanted(adds)
+    local mode = choice("ele_aoe_mode", "auto")
+    if mode == "single" then return false end
+    if mode == "aoe" then return true end
+    return adds >= chainMin()
+end
+
+local function runFlameShock(aoe)
+    if not enabled("ele_flame_shock") then return false end
+    if aoe and not enabledOff("ele_flame_shock_aoe") then return false end
+    if not S.flameShock:Known() then return false end
+    local hp = hpOf(target)
+    if hp ~= nil and hp < number("ele_dot_min_hp", 20) then return false end
+    local ttd = targetTtd()
+    if ttd ~= nil and ttd < number("ele_flame_shock_min_ttd", 8) then return false end
+    local left = dotLeft(S.flameShock, target)
+    if left ~= nil and left > number("ele_flame_shock_refresh", 2.5) then return false end
+    return S.flameShock:Cast(target, "flame shock") and true or false
+end
+
+-- Fire Nova detonates the active fire totem. In AoE mode it goes on cooldown (the
+-- guide); on a single target only if the user asked for it.
+local function runFireNova(adds, aoe)
+    if not enabled("ele_fire_nova") then return false end
+    if not S.fireNova:Known() then return false end
+    if aoe then
+        if adds < number("ele_fire_nova_min_targets", 2) then return false end
+    elseif not enabledOff("ele_fire_nova_single") then
+        return false
+    end
+    if fireTotemUp() == false then return false end
+    return S.fireNova:Cast(player, "fire nova") and true or false
+end
+
+local function runDamage(adds)
+    if not manaAbove(number("ele_mana_floor", 0)) then return false end
+    local aoe = aoeWanted(adds)
+    local chainOn = enabled("ele_chain_lightning")
+    local boltOn = enabled("ele_lightning_bolt")
+    if aoe then
+        if runFireNova(adds, true) then return true end
+        if runFlameShock(true) then return true end
+        if chainOn and S.chainLightning:Cast(target, "chain lightning") then return true end
+        if enabled("ele_aoe_filler") and boltOn and S.lightningBolt:Cast(target, "aoe filler") then
+            return true
+        end
+        return false
+    end
+    if runFlameShock(false) then return true end
+    if runFireNova(adds, false) then return true end
+    if enabledOff("ele_chain_single") and chainOn
+        and S.chainLightning:Cast(target, "chain lightning") then
+        return true
+    end
+    -- Lava Burst is not in the guide's list. It is a rune ability on this client
+    -- and ships OFF; it only fires with Flame Shock on the target.
+    if enabledOff("ele_lava_burst") and S.lavaBurst:Known() and dotLeft(S.flameShock, target) ~= nil
+        and S.lavaBurst:Cast(target, "lava burst") then
+        return true
+    end
+    if boltOn and S.lightningBolt:Cast(target, "lightning bolt") then return true end
+    return false
+end
+
+-- === THE PULL ==========================================================
+-- A caster opens at range with a hard cast or an instant, once, out of combat.
+local function runPull()
+    local how = choice("ele_pull", "lightning_bolt")
+    if how == "none" then return false end
+    if player.combat or not haveFoe() then return false end
+    if not manaAbove(number("ele_pull_mana", 30)) then return false end
+    local t = now()
+    if t - V.lastPullAt < 1.5 then return false end
+    local spell = S.lightningBolt
+    if how == "flame_shock" then spell = S.flameShock
+    elseif how == "chain_lightning" then spell = S.chainLightning end
+    if spell:Cast(target, "pull") then
+        V.lastPullAt = t
+        return true
+    end
+    return false
+end
+
+-- === THE TICK ==========================================================
+
+actor:Init(function()
+    noteTargetChange()
+
+    -- ENGAGE sits before the combat gate: when a party member pulls we are not in
+    -- combat yet, and that is exactly when a target should be picked.
+    local engageMob
+    if enabled("ele_auto_engage") then
+        engageMob = findAttacker(defendTokens())
+        if engageMob and not haveFoe() and not engageSuppressed() then
+            if targetUnit(engageMob) then return end
+        end
+    end
+
+    -- BUG #93 (Forever): a cast out of combat while mounted dismounts; only a definite not-mounted lets upkeep through.
+    local mountHold = not player.combat and player.mounted ~= false
+    if not mountHold and runSelfHeal() then return end
+
+    local adds = 1
+    if haveFoe() then adds = enemiesAround(target, number("ele_aoe_range", 12)) end
+
+    -- OUT OF COMBAT: shield, totems in advance, then the pull.
+    if not player.combat and not engageMob then
+        if not mountHold then
+            if runShield(false) then return end
+            if runTotems(adds) then return end
+        end
+        if runPull() then return end
+        return
+    end
+
+    -- IN COMBAT
+    if runShield(true) then return end
+    if not haveFoe() then return end
+
+    if runInterrupt() then return end
+    if runGrounding() then return end
+    if runPurge() then return end
+    if runTotems(adds) then return end
+    if runBurst(adds) then return end
+    runDamage(adds)
+end, 0.1)
+
+return actor

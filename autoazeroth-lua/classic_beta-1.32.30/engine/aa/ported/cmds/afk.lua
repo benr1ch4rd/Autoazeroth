@@ -1,0 +1,7 @@
+-- aa/ported/cmds/afk.lua -- REMOVED. aa/systems/anti_afk.lua is the only anti-AFK.
+--
+-- Kept as an empty file for ONE release. engine_load_order.lua is in the LOADER
+-- (LOADER_SET), so loaders already in the field still list this path, and a listed
+-- file that is missing from the bundle is a failed module on every client. Delete
+-- this file and its load-order entry (and golden_pack_retail.txt) together with the
+-- next loader ship.

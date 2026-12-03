@@ -1,0 +1,73 @@
+-- aa/data/danger_geometry.lua
+-- CURATED, HAND-AUTHORED. This is NOT a generated file and must not be
+-- regenerated -- there is no generator for it, because there is no source to
+-- generate it from. It holds ONE thing: geometry WE measured ourselves.
+--
+-- === WHY THIS FILE EXISTS AND WHY IT SHIPS EMPTY =========================
+--
+-- Four things can claim to know how big a ground effect is, and until now the
+-- ranking between them was implicit. It is now explicit, and this table is
+-- rank 1 (see AA.Danger.GeometryRadius / GeometryShape in aa/systems/danger.lua):
+--
+--   1. HERE                        -- we measured it, in game, ourselves
+--   2. LIVE-MEASURED               -- the BOT measured it, off the object, at
+--                                     an offset that had to reproduce radii we
+--                                     already trusted. Lives in the character's
+--                                     config profile, not in a file.
+--   3. AA.DangerGeometryEvade      -- third party, and only where THEY flagged
+--                                     the radius as measured
+--   4. AA.AreaTriggerShapes        -- DB2, where DB2 actually has a radius
+--   5. AA.DangerGeometryEvade      -- third party, unmeasured
+--   6. nothing. ABSENT IS THE CORRECT ANSWER when nobody knows.
+--
+-- A ROW HERE STILL WINS OVER A LIVE MEASUREMENT, and that is the point of rank
+-- 1: the live read gives BoundsRadius2D, the server's SEARCH radius, which is
+-- not always the radius that hurts. A person who watched the effect can say so;
+-- a float cannot.
+--
+-- IT SHIPS EMPTY BECAUSE WE HAVE NOT MEASURED ANY YET. An empty table is the
+-- honest state; a table pre-filled with plausible numbers would outrank real
+-- DB2 data with guesses, which is the exact inversion this ranking exists to
+-- prevent. Do not seed it. Do not copy rows up from rank 2 to "promote" them --
+-- that would erase the fact that a third party, not us, supplied them.
+--
+-- === HOW TO ADD A ROW ====================================================
+--
+-- A row goes in here when, and only when, someone has WATCHED the effect in
+-- game and established the number. The M+ Danger plugin's recorder
+-- (aa/scripts/mplus-danger/script.lua, cfg "record") is the intended way to
+-- collect the raw sightings; promoting one to this file is a human decision.
+--
+--   [spellId] = {
+--       shape  = "circle" | "cone" | "rect",   -- REQUIRED. Never inferred.
+--       radius = <yards>,   -- circle ONLY. A circle's radius, nothing else.
+--       width  = <yards>,   -- rect only
+--       length = <yards>,   -- rect footprint length, or a cone's REACH
+--       note   = "how it was measured, by whom, when",   -- REQUIRED
+--   },
+--
+-- KEY = the CREATING SPELL ID, i.e. what AA.ObjectManager:TriggerSpell()
+-- returns for a live trigger, and the same key space as
+-- aa/data/areatrigger_shapes.lua. NOT the object's raw t.id (a visual id on
+-- this build) and NOT the ability's cast id.
+--
+-- `note` IS NOT OPTIONAL. A number in this file outranks DB2, so it has to be
+-- able to justify itself to whoever reads it in six months. "Measured in a +14
+-- Murder Row, 2026-09-06, three sightings, ring edge to player centre" is a
+-- note. "8" is not.
+--
+-- NEVER WRITE A NUMBER YOU DID NOT SEE. A wrong radius is worse than no radius:
+-- an absent one leaves the zone drawn at whatever the fallbacks know and the
+-- player still sees a ring, while a wrong one draws a small ring inside a big
+-- effect and walks the bot into it.
+--
+-- NO CONE ANGLE FIELD EXISTS HERE ON PURPOSE. Cone half-angles live in
+-- aa/data/spell_shapes.lua, which derives them from
+-- SpellTargetRestrictions.ConeDegrees and already handles the halving and the
+-- rear-cone encoding. A second, hand-typed angle here would be the second
+-- source that file's header exists to prevent.
+local Host, AA = ...
+
+AA.DangerGeometryCurated = {
+    -- (empty -- see above. Add measured rows here.)
+}
